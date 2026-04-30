@@ -561,6 +561,16 @@ def _require_native_riscv_host():
     return host_width
 
 
+def _riscv_metadata_width(metadata, field_name, parser):
+    value = getattr(metadata, field_name, None)
+    if not value:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+    try:
+        return parser(value)
+    except ValueError as exc:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
+
+
 def _validate_native_riscv_metadata(metadata):
     host_width = _require_native_riscv_host()
 
@@ -568,35 +578,13 @@ def _validate_native_riscv_metadata(metadata):
     if binary_ext != "obj":
         raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
 
-    target_triple = getattr(metadata, "riscv_target_triple", None)
-    if not target_triple:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
-    try:
-        triple_width = _riscv_width_from_triple(target_triple)
-    except ValueError as exc:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
-    if triple_width != host_width:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
-
-    abi = getattr(metadata, "riscv_abi", None)
-    if not abi:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
-    try:
-        abi_width = _riscv_width_from_abi(abi)
-    except ValueError as exc:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
-    if abi_width != host_width:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
-
-    arch = getattr(metadata, "riscv_arch", None)
-    if not arch:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
-    try:
-        arch_width = _validate_riscv_arch_metadata(arch)
-    except ValueError as exc:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
-    if arch_width != host_width:
-        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+    for width in (
+        _riscv_metadata_width(metadata, "riscv_target_triple", _riscv_width_from_triple),
+        _riscv_metadata_width(metadata, "riscv_abi", _riscv_width_from_abi),
+        _riscv_metadata_width(metadata, "riscv_arch", _validate_riscv_arch_metadata),
+    ):
+        if width != host_width:
+            raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
 
 
 def _json_default(value):
@@ -604,10 +592,9 @@ def _json_default(value):
         return value.decode("utf-8", errors="backslashreplace")
     if isinstance(value, Path):
         return str(value)
-    if hasattr(value, "_asdict"):
-        return value._asdict()
-    if hasattr(value, "__dict__"):
-        return vars(value)
+    json_object = _metadata_as_json_object(value)
+    if json_object is not value:
+        return json_object
     return str(value)
 
 
@@ -667,29 +654,16 @@ class RISCVNativeLauncher(CPULauncher):
 class RISCVRemoteLauncher(object):
 
     def __init__(self, src, metadata, runner_cmd):
-        self._src = src
         self._metadata = metadata
         self._runner_cmd = list(runner_cmd)
-
-        constants = src.constants if hasattr(src, "constants") else dict()
 
         def cst_key(i):
             return src.fn.arg_names.index(i) if isinstance(i, str) else i
 
-        self._constants = {cst_key(key): value for key, value in constants.items()}
-        self._signature = {cst_key(key): value for key, value in src.signature.items()}
-
+        signature = {cst_key(key): value for key, value in src.signature.items()}
         flat_signature = []
-
-        def flatten(sig):
-            if isinstance(sig, tuple):
-                for x in sig:
-                    flatten(x)
-            else:
-                flat_signature.append(sig)
-
-        for sig in self._signature.values():
-            flatten(sig)
+        for sig in signature.values():
+            _flatten_signature(sig, flat_signature)
 
         self._has_pointer_args = any(ty[0] == "*" for ty in flat_signature if ty != "constexpr")
 

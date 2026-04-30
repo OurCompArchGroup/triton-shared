@@ -377,17 +377,9 @@ class RISCVOptions:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _append_riscv_feature(features, feature):
-    if feature not in features:
-        features.append(feature)
-
-
 def _riscv_arch_features(arch):
     _, parsed_features = _parse_riscv_arch(arch)
-    features = []
-    for feature in parsed_features:
-        _append_riscv_feature(features, feature)
-    return features
+    return list(dict.fromkeys(parsed_features))
 
 
 def _riscv_explicit_features(features):
@@ -434,11 +426,7 @@ def _riscv_effective_feature_order(arch, features):
 
 
 def _riscv_mattr(options):
-    features = [
-        f"+{name}"
-        for name in _riscv_effective_feature_order(options.arch, options.features)
-    ]
-    return ",".join(features)
+    return ",".join(f"+{name}" for name in _riscv_effective_feature_order(options.arch, options.features))
 
 
 def _build_riscv_llc_command(src_path, dst_path, options):
@@ -613,13 +601,13 @@ class RISCVBackend:
         _add_shared_compiler_stages(stages, options, options.emit_mode, _riscv_llir_to_bin)
 
     def restore_from_metadata(self, metadata):
-        binary_ext = getattr(metadata, "binary_ext", None)
-        if binary_ext is None and isinstance(metadata, dict):
-            binary_ext = metadata.get("binary_ext")
-        if binary_ext is None:
-            binary_ext = getattr(metadata, "riscv_emit_mode", None)
+        binary_ext = None
+        for name in ("binary_ext", "riscv_emit_mode"):
+            binary_ext = getattr(metadata, name, None)
             if binary_ext is None and isinstance(metadata, dict):
-                binary_ext = metadata.get("riscv_emit_mode")
+                binary_ext = metadata.get(name)
+            if binary_ext is not None:
+                break
         if binary_ext is None:
             return
         binary_ext = str(binary_ext).strip().lower()
