@@ -81,6 +81,67 @@ triton.runtime.driver.set_active(CPUDriver())
 
 For more examples, please refer to `python/examples`.
 
+### 4. Generic RISC-V backend
+
+The repository also contains a generic RISC-V backend path that reuses the same TritonShared lowering stages as the reference CPU backend, then emits a target RISC-V artifact instead of linking a host Python launcher.
+
+The default target is:
+
+```text
+target_triple = riscv64-unknown-elf
+arch = rv64gc
+abi = lp64d
+emit_mode = obj
+```
+
+RISC-V target options are normalized before emission. The supported option names are `target_triple`, `arch`, `abi`, `features` or `feature_string`, `relocation_model`, `code_model`, and `emit_mode`. Use `emit_mode=obj` to emit an object file and `emit_mode=asm` to emit assembly. Explicit feature strings are passed to LLVM together with features derived from `arch`.
+
+Real artifact emission requires `LLVM_BINARY_DIR` to point at an LLVM build whose `llc --version` output lists RISC-V target support, including `riscv64` for the default target:
+
+```bash
+export LLVM_BINARY_DIR=<path-to-your-llvm-binaries>
+"$LLVM_BINARY_DIR/llc" --version
+```
+
+The fast backend tests always run the mocked command and metadata coverage. The real-tool RISC-V artifact test is gated on `LLVM_BINARY_DIR`, `llc` being runnable, and RISC-V target availability:
+
+```bash
+python test/Backend/test_riscv_backend.py -v
+```
+
+If the LLVM toolchain is not available, the real-tool test is skipped rather than requiring a physical RISC-V machine. When available, it compiles a minimal LLVM IR kernel to both object and assembly artifacts.
+
+Runtime execution is `compile-only` by default:
+
+```bash
+export TRITON_SHARED_RISCV_RUNTIME=compile-only
+```
+
+In this mode, a RISC-V object is never linked into the host CPU launcher. Launching a RISC-V kernel fails before any CPU launcher or `load_binary` path is used.
+
+Native mode is explicit:
+
+```bash
+export TRITON_SHARED_RISCV_RUNTIME=native
+```
+
+Native mode is only accepted when `platform.machine()` reports `riscv32` or `riscv64`. It requires `emit_mode=obj`, and the cached RISC-V metadata must carry a target triple, arch, and ABI. The ABI must be one of `ilp32`, `ilp32f`, `ilp32d`, `lp64`, `lp64f`, or `lp64d`, and the triple, arch, and ABI pointer widths must match the host. Only after those checks does the driver reuse the local launcher/link path.
+
+Remote-runner mode is also explicit:
+
+```bash
+export TRITON_SHARED_RISCV_RUNTIME=remote
+export TRITON_SHARED_RISCV_REMOTE_RUNNER="<runner-command>"
+```
+
+The runner command is invoked as:
+
+```text
+<runner-command> --artifact <path> --metadata <path>
+```
+
+The artifact file contains the emitted RISC-V object or assembly bytes. The metadata file contains the launch grid, packed kernel metadata, launch metadata, and scalar arguments as JSON. A QEMU wrapper or board farm client can be supplied as the runner command, but the driver does not silently fall back to host execution. Pointer arguments are rejected before the runner is invoked until a buffer-marshalling protocol is defined.
+
 ## Implementation details
 
 Even though a valid triton program can perform load and store in arbitrary memory locations, the prototype only supports lowering programs that have structured memory access patterns.
