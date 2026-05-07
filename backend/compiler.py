@@ -84,6 +84,84 @@ def _llir_to_bin(llir: str, metadata, options):
         return Path(dst_path).read_bytes()
 
 
+def _make_ttir(mod, metadata, options):
+    pm = ir.pass_manager(mod.context)
+    pm.enable_debug()
+    passes.common.add_inliner(pm)
+    passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+    passes.common.add_canonicalizer(pm)
+    passes.ttir.add_combine(pm)
+    passes.ttir.add_reorder_broadcast(pm)
+    passes.common.add_cse(pm)
+    passes.ttir.add_triton_licm(pm)
+    passes.common.add_symbol_dce(pm)
+    passes.ttir.add_loop_unroll(pm)
+    pm.run(mod, 'make_ttir')
+    return mod
+
+
+def _make_tt_shared_ir(mod, metadata, options):
+    pm = ir.pass_manager(mod.context)
+    pm.enable_debug()
+    if _get_sanitizer_type() != "":
+        print("Building with sanitizer support...")
+        # has to run before the other passes as operates on the tt dialect
+        triton_shared.add_llvm_debug_info(pm)
+    triton_shared.add_triton_to_linalg_experimental(pm)
+    pm.run(mod, 'make_tt_shared_ir')
+    return mod
+
+
+def _make_llir(mod, metadata, options):
+    pm = ir.pass_manager(mod.context)
+    pm.enable_debug()
+    triton_shared.add_convert_linalg_to_affine_loops(pm)
+
+    # Note: eliminate-empty-tensors fails when there are multiple func.return ops
+    # in a single kernel which are the results of early returns.
+    # See python/examples/test_early_return.py for examples.
+    # We disable this pass for now since performance on CPU isn't the main
+    # focus at the moment.
+    # triton_shared.add_eliminate_empty_tensors(pm)
+
+    triton_shared.add_empty_tensor_to_alloc_tensor(pm)
+    triton_shared.add_one_shot_bufferize(pm)
+    triton_shared.add_lower_affine(pm)
+    triton_shared.add_convert_linalg_to_loops(pm)
+    triton_shared.add_expand_strided_metadata(pm)
+    triton_shared.add_convert_scf_to_cf(pm)
+    triton_shared.add_convert_arith_to_llvm(pm)
+    triton_shared.add_convert_math_to_llvm(pm)
+    triton_shared.add_convert_complex_to_llvm(pm)
+    triton_shared.add_convert_vector_to_llvm(pm)
+    triton_shared.add_convert_index_to_llvm(pm)
+    triton_shared.add_memref_expand(pm)
+    triton_shared.add_finalize_memref_to_llvm(pm)
+    triton_shared.add_convert_func_to_llvm(pm)
+    triton_shared.add_convert_cf_to_llvm(pm)
+    # Lowering memrefs creates more affine.apply ops.
+    # Lowering these affine ops again creates further arith ops,
+    # so we have to run these two passes again here.
+    triton_shared.add_lower_affine(pm)
+    triton_shared.add_convert_arith_to_llvm(pm)
+    # Remove all unrealized casts created
+    triton_shared.add_reconcile_unrealized_casts(pm)
+    pm.run(mod, 'make_llir')
+
+    # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
+    llvm.init_targets()
+    context = llvm.context()
+    llvm_mod = llvm.to_module(mod, context)
+    return str(llvm_mod)
+
+
+def _add_shared_compiler_stages(stages, options, artifact_stage_name, artifact_fn):
+    stages["ttir"] = lambda src, metadata: _make_ttir(src, metadata, options)
+    stages["ttsharedir"] = lambda src, metadata: _make_tt_shared_ir(src, metadata, options)
+    stages["llir"] = lambda src, metadata: _make_llir(src, metadata, options)
+    stages[artifact_stage_name] = lambda src, metadata: artifact_fn(src, metadata, options)
+
+
 @dataclass(frozen=True)
 class CPUOptions:
     debug: bool = False
@@ -146,80 +224,18 @@ class CPUBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, options):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        passes.common.add_inliner(pm)
-        passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
-        passes.common.add_canonicalizer(pm)
-        passes.ttir.add_combine(pm)
-        passes.ttir.add_reorder_broadcast(pm)
-        passes.common.add_cse(pm)
-        passes.ttir.add_triton_licm(pm)
-        passes.common.add_symbol_dce(pm)
-        passes.ttir.add_loop_unroll(pm)
-        pm.run(mod, 'make_ttir')
-        return mod
+        return _make_ttir(mod, metadata, options)
 
     @staticmethod
     def make_tt_shared_ir(mod, metadata, options):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        if _get_sanitizer_type() != "":
-            print("Building with sanitizer support...")
-            # has to run before the other passes as operates on the tt dialect
-            triton_shared.add_llvm_debug_info(pm)
-        triton_shared.add_triton_to_linalg_experimental(pm)
-        pm.run(mod, 'make_tt_shared_ir')
-        return mod
+        return _make_tt_shared_ir(mod, metadata, options)
 
     @staticmethod
     def make_llir(mod, metadata, options):
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-        triton_shared.add_convert_linalg_to_affine_loops(pm)
+        return _make_llir(mod, metadata, options)
 
-        # Note: eliminate-empty-tensors fails when there are multiple func.return ops
-        # in a single kernel which are the results of early returns.
-        # See python/examples/test_early_return.py for examples.
-        # We disable this pass for now since performance on CPU isn't the main
-        # focus at the moment.
-        # triton_shared.add_eliminate_empty_tensors(pm)
-
-        triton_shared.add_empty_tensor_to_alloc_tensor(pm)
-        triton_shared.add_one_shot_bufferize(pm)
-        triton_shared.add_lower_affine(pm)
-        triton_shared.add_convert_linalg_to_loops(pm)
-        triton_shared.add_expand_strided_metadata(pm)
-        triton_shared.add_convert_scf_to_cf(pm)
-        triton_shared.add_convert_arith_to_llvm(pm)
-        triton_shared.add_convert_math_to_llvm(pm)
-        triton_shared.add_convert_complex_to_llvm(pm)
-        triton_shared.add_convert_vector_to_llvm(pm)
-        triton_shared.add_convert_index_to_llvm(pm)
-        triton_shared.add_memref_expand(pm)
-        triton_shared.add_finalize_memref_to_llvm(pm)
-        triton_shared.add_convert_func_to_llvm(pm)
-        triton_shared.add_convert_cf_to_llvm(pm)
-        # Lowering memrefs creates more affine.apply ops.
-        # Lowering these affine ops again creates further arith ops,
-        # so we have to run these two passes again here.
-        triton_shared.add_lower_affine(pm)
-        triton_shared.add_convert_arith_to_llvm(pm)
-        # Remove all unrealized casts created
-        triton_shared.add_reconcile_unrealized_casts(pm)
-        pm.run(mod, 'make_llir')
-
-        # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
-        llvm.init_targets()
-        context = llvm.context()
-        llvm_mod = llvm.to_module(mod, context)
-        return str(llvm_mod)
-
-    def add_stages(self, stages, options, language):
-        stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-        stages["ttsharedir"] = lambda src, metadata: self.make_tt_shared_ir(src, metadata, options)
-        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options)
-        stages["obj"] = lambda src, metadata: _llir_to_bin(src, metadata, options)
+    def add_stages(self, stages, options, language=None):
+        _add_shared_compiler_stages(stages, options, "obj", _llir_to_bin)
 
     @functools.lru_cache()
     def hash(self):
