@@ -1,7 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates, Microsoft Corporation.
 # Licensed under the MIT license.
 
+import functools
 import hashlib
+import json
 import tempfile
 
 import os
@@ -9,6 +11,8 @@ import subprocess
 import platform
 import importlib.util
 import sys
+import shlex
+import re
 
 from pathlib import Path
 
@@ -447,10 +451,304 @@ class CPUUtils(object):
         )
 
 
-class CPUDriver(DriverBase):
+_RISCV_UNSUPPORTED_RUNTIME_MESSAGE = (
+    "RISC-V execution requires native RISC-V, QEMU, or remote-runner configuration; "
+    "compile-only RISC-V artifacts cannot be launched by the host CPU launcher."
+)
+_RISCV_RUNTIME_MODES = {"compile-only", "native", "remote"}
+_RISCV_REMOTE_RUNNER_ENV = "TRITON_SHARED_RISCV_REMOTE_RUNNER"
+_RISCV_ABIS = {"ilp32", "ilp32f", "ilp32d", "lp64", "lp64f", "lp64d"}
+_RISCV_NATIVE_HOST_MESSAGE = (
+    "Native RISC-V execution requires a RISC-V host (platform.machine() must report riscv32 or riscv64)."
+)
+_RISCV_NATIVE_ARTIFACT_MESSAGE = (
+    "Native RISC-V execution requires obj artifacts and matching target metadata."
+)
+_RISCV_REMOTE_POINTER_MESSAGE = (
+    "Remote RISC-V execution does not yet support pointer arguments; only scalar arguments are allowed."
+)
+_RISCV_BASE_ISAS = {"i", "e", "g"}
+_RISCV_SINGLE_LETTER_EXTENSIONS = {"m", "a", "f", "d", "q", "c", "b", "j", "p", "v", "h"}
+_RISCV_EXTENSION_RE = re.compile(r"[a-z][a-z0-9]*")
+
+
+def _resolve_riscv_runtime_mode(runtime_mode=None):
+    if runtime_mode is None:
+        runtime_mode = os.getenv("TRITON_SHARED_RISCV_RUNTIME", "compile-only")
+    runtime_mode = runtime_mode.strip().lower()
+    if runtime_mode not in _RISCV_RUNTIME_MODES:
+        raise ValueError(
+            f"Unsupported TRITON_SHARED_RISCV_RUNTIME {runtime_mode!r}; expected one of {sorted(_RISCV_RUNTIME_MODES)}."
+        )
+    return runtime_mode
+
+
+def _resolve_riscv_remote_runner(remote_runner=None):
+    if remote_runner is None:
+        remote_runner = os.getenv(_RISCV_REMOTE_RUNNER_ENV, "")
+    if not remote_runner:
+        raise ValueError(f"{_RISCV_REMOTE_RUNNER_ENV} must be set when TRITON_SHARED_RISCV_RUNTIME=remote.")
+    if isinstance(remote_runner, (list, tuple)):
+        return [str(arg) for arg in remote_runner]
+    return shlex.split(remote_runner)
+
+
+def _riscv_host_width():
+    machine = platform.machine().lower()
+    if machine.startswith("riscv64"):
+        return 64
+    if machine.startswith("riscv32"):
+        return 32
+    return None
+
+
+def _riscv_width_from_triple(target_triple):
+    if target_triple.startswith("riscv32"):
+        return 32
+    if target_triple.startswith("riscv64"):
+        return 64
+    raise ValueError(f"RISC-V target_triple must start with riscv32 or riscv64, got {target_triple!r}.")
+
+
+def _riscv_width_from_abi(abi):
+    if abi not in _RISCV_ABIS:
+        raise ValueError(f"Unsupported RISC-V abi {abi!r}.")
+    if abi.startswith("ilp32"):
+        return 32
+    return 64
+
+
+def _riscv_width_from_arch(arch):
+    if arch.startswith("rv32"):
+        return 32
+    if arch.startswith("rv64"):
+        return 64
+    raise ValueError(f"RISC-V arch must start with rv32 or rv64, got {arch!r}.")
+
+
+def _validate_riscv_arch_metadata(arch):
+    width = _riscv_width_from_arch(arch)
+    suffix = arch[4:]
+    components = suffix.split("_")
+    if not suffix or any(component == "" for component in components):
+        raise ValueError(f"Malformed RISC-V arch metadata {arch!r}.")
+
+    base_component = components[0]
+    base_isa = base_component[0]
+    if base_isa not in _RISCV_BASE_ISAS:
+        raise ValueError(f"Malformed RISC-V arch metadata {arch!r}.")
+
+    seen_extensions = set()
+    if base_isa == "g":
+        seen_extensions.update(("m", "a", "f", "d"))
+
+    for extension in base_component[1:]:
+        if extension not in _RISCV_SINGLE_LETTER_EXTENSIONS or extension in seen_extensions:
+            raise ValueError(f"Malformed RISC-V arch metadata {arch!r}.")
+        seen_extensions.add(extension)
+
+    for extension in components[1:]:
+        if _RISCV_EXTENSION_RE.fullmatch(extension) is None:
+            raise ValueError(f"Malformed RISC-V arch metadata {arch!r}.")
+
+    return width
+
+
+def _require_native_riscv_host():
+    host_width = _riscv_host_width()
+    if host_width is None:
+        raise RuntimeError(_RISCV_NATIVE_HOST_MESSAGE)
+    return host_width
+
+
+def _validate_native_riscv_metadata(metadata):
+    host_width = _require_native_riscv_host()
+
+    binary_ext = getattr(metadata, "binary_ext", None)
+    if binary_ext != "obj":
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+
+    target_triple = getattr(metadata, "riscv_target_triple", None)
+    if not target_triple:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+    try:
+        triple_width = _riscv_width_from_triple(target_triple)
+    except ValueError as exc:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
+    if triple_width != host_width:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+
+    abi = getattr(metadata, "riscv_abi", None)
+    if not abi:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+    try:
+        abi_width = _riscv_width_from_abi(abi)
+    except ValueError as exc:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
+    if abi_width != host_width:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+
+    arch = getattr(metadata, "riscv_arch", None)
+    if not arch:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+    try:
+        arch_width = _validate_riscv_arch_metadata(arch)
+    except ValueError as exc:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE) from exc
+    if arch_width != host_width:
+        raise RuntimeError(_RISCV_NATIVE_ARTIFACT_MESSAGE)
+
+
+def _json_default(value):
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="backslashreplace")
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "_asdict"):
+        return value._asdict()
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return str(value)
+
+
+def _metadata_as_json_object(metadata):
+    if hasattr(metadata, "_asdict"):
+        return metadata._asdict()
+    if isinstance(metadata, dict):
+        return metadata
+    if hasattr(metadata, "__dict__"):
+        return vars(metadata)
+    return metadata
+
+
+def _riscv_remote_launch_metadata(compiled_metadata, gridX, gridY, gridZ, stream, kernel_metadata, launch_metadata,
+                                  launch_enter_hook, launch_exit_hook, args):
+    return {
+        "compiled_metadata": _metadata_as_json_object(compiled_metadata),
+        "grid": [gridX, gridY, gridZ],
+        "stream": stream,
+        "kernel_metadata": kernel_metadata,
+        "launch_metadata": launch_metadata,
+        "launch_enter_hook": launch_enter_hook is not None,
+        "launch_exit_hook": launch_exit_hook is not None,
+        "args": list(args),
+    }
+
+
+def _evaluate_launch_metadata(launch_metadata):
+    if launch_metadata is None or isinstance(launch_metadata, dict):
+        return launch_metadata
+    get_metadata = getattr(launch_metadata, "get", None)
+    if callable(get_metadata):
+        return get_metadata()
+    return launch_metadata
+
+
+def _raise_unsupported_riscv_runtime():
+    raise RuntimeError(_RISCV_UNSUPPORTED_RUNTIME_MESSAGE)
+
+
+class RISCVLauncher(object):
+
+    def __init__(self, src, metadata):
+        _raise_unsupported_riscv_runtime()
+
+    def __call__(self, *args, **kwargs):
+        _raise_unsupported_riscv_runtime()
+
+
+class RISCVNativeLauncher(CPULauncher):
+
+    def __init__(self, src, metadata):
+        _validate_native_riscv_metadata(metadata)
+        super().__init__(src, metadata)
+
+
+class RISCVRemoteLauncher(object):
+
+    def __init__(self, src, metadata, runner_cmd):
+        self._src = src
+        self._metadata = metadata
+        self._runner_cmd = list(runner_cmd)
+
+        constants = src.constants if hasattr(src, "constants") else dict()
+
+        def cst_key(i):
+            return src.fn.arg_names.index(i) if isinstance(i, str) else i
+
+        self._constants = {cst_key(key): value for key, value in constants.items()}
+        self._signature = {cst_key(key): value for key, value in src.signature.items()}
+
+        flat_signature = []
+
+        def flatten(sig):
+            if isinstance(sig, tuple):
+                for x in sig:
+                    flatten(x)
+            else:
+                flat_signature.append(sig)
+
+        for sig in self._signature.values():
+            flatten(sig)
+
+        self._has_pointer_args = any(ty[0] == "*" for ty in flat_signature if ty != "constexpr")
+
+    def __call__(self, gridX, gridY, gridZ, stream, kernel_obj, kernel_metadata, launch_metadata,
+                 launch_enter_hook, launch_exit_hook, *args):
+        if self._has_pointer_args:
+            raise RuntimeError(_RISCV_REMOTE_POINTER_MESSAGE)
+
+        if launch_enter_hook is not None:
+            launch_enter_hook(launch_metadata)
+        evaluated_launch_metadata = _evaluate_launch_metadata(launch_metadata)
+        payload = _riscv_remote_launch_metadata(
+            self._metadata, gridX, gridY, gridZ, stream, kernel_metadata, evaluated_launch_metadata, launch_enter_hook,
+            launch_exit_hook, args
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = Path(tmpdir)
+            artifact_path = tmpdir / "kernel.bin"
+            metadata_path = tmpdir / "metadata.json"
+            artifact_path.write_bytes(kernel_obj)
+            metadata_path.write_text(json.dumps(payload, default=_json_default))
+            try:
+                subprocess.check_call(self._runner_cmd + ["--artifact", str(artifact_path), "--metadata", str(metadata_path)])
+            finally:
+                if launch_exit_hook is not None:
+                    launch_exit_hook(launch_metadata)
+
+
+class RISCVUtils(object):
+    def __init__(self, runtime_mode="compile-only", remote_runner=None):
+        self.runtime_mode = runtime_mode
+        self.remote_runner = remote_runner
+
+    def get_device_properties(self, device):
+        max_shared_mem = 0 if self.runtime_mode == "compile-only" else sys.maxsize
+        return {
+          "max_shared_mem": max_shared_mem,
+          "multiprocessor_count": None,
+          "sm_clock_rate": None,
+          "mem_clock_rate": None,
+          "mem_bus_width": None
+        }
+
+    def load_binary(self, name, kernel_obj, shared, device):
+        if self.runtime_mode == "compile-only":
+            _raise_unsupported_riscv_runtime()
+        return (
+          None,       # module
+          kernel_obj, # function
+          None,       # n_regs
+          None,       # n_spills
+          sys.maxsize, # n_max_threads
+        )
+
+
+class CPUDriver:
 
     def __init__(self):
-        super().__init__()
         self.utils = CPUUtils()
         self.launcher_cls = CPULauncher
         self.binary_ext = "obj"
@@ -492,4 +790,107 @@ class CPUDriver(DriverBase):
     
     def map_python_to_cpp_type(self, ty: str) -> str:
         return _ty_to_cpp(ty)
+
+
+class RISCVDriver:
+
+    def __init__(self, binary_ext="obj", runtime_mode=None, remote_runner=None):
+        if binary_ext not in ("obj", "asm"):
+            raise ValueError(f"Unsupported RISC-V binary_ext {binary_ext!r}.")
+        self.runtime_mode = _resolve_riscv_runtime_mode(runtime_mode)
+        self.allows_riscv_runtime = self.runtime_mode in ("native", "remote")
+        self.remote_runner = None
+
+        if self.runtime_mode == "native":
+            _require_native_riscv_host()
+            if binary_ext != "obj":
+                raise RuntimeError("Native RISC-V execution requires obj artifacts.")
+            self.launcher_cls = RISCVNativeLauncher
+        elif self.runtime_mode == "remote":
+            self.remote_runner = _resolve_riscv_remote_runner(remote_runner)
+            self.launcher_cls = functools.partial(RISCVRemoteLauncher, runner_cmd=self.remote_runner)
+        else:
+            self.launcher_cls = RISCVLauncher
+
+        self.utils = RISCVUtils(self.runtime_mode, self.remote_runner)
+        self.binary_ext = binary_ext
+
+    @staticmethod
+    def is_active():
+        return False
+
+    def get_benchmarker(self):
+        from triton.testing import do_bench
+        return do_bench
+
+    def get_device_capability(self):
+        return ("riscv", 0)
+
+    def get_current_stream(self, device):
+        return None
+
+    def get_current_device(self):
+        return "riscv"
+
+    def set_current_device(self, device):
+        assert device == "riscv"
+        return
+
+    def get_current_target(self):
+        if self.runtime_mode == "native":
+            host_width = _require_native_riscv_host()
+            return GPUTarget("riscv", f"rv{host_width}gc", 0)
+        return GPUTarget("riscv", "rv64gc", 0)
+
+    def get_active_torch_device(self):
+        if not self.allows_riscv_runtime:
+            _raise_unsupported_riscv_runtime()
+        import torch
+        return torch.device("cpu")
+
+    def assemble_tensormap_to_arg(self, tensormaps_info, args):
+        return args
+
+    def map_python_to_cpp_type(self, ty: str) -> str:
+        return _ty_to_cpp(ty)
+
+
+class TritonSharedDriver(DriverBase):
+    def __init__(self):
+        super().__init__()
+        self._driver = CPUDriver()
+        self.utils = self._driver.utils
+        self.launcher_cls = self._driver.launcher_cls
+        self.binary_ext = self._driver.binary_ext
+
+    @staticmethod
+    def is_active():
+        return False
+
+    def get_benchmarker(self):
+        return self._driver.get_benchmarker()
+
+    def get_device_capability(self):
+        return self._driver.get_device_capability()
+
+    def get_current_stream(self, device):
+        return self._driver.get_current_stream(device)
+
+    def get_current_device(self):
+        return self._driver.get_current_device()
+
+    def set_current_device(self, device):
+        return self._driver.set_current_device(device)
+
+    def get_current_target(self):
+        return self._driver.get_current_target()
+
+    def get_active_torch_device(self):
+        return self._driver.get_active_torch_device()
+
+    def assemble_tensormap_to_arg(self, tensormaps_info, args):
+        return self._driver.assemble_tensormap_to_arg(tensormaps_info, args)
+
+    def map_python_to_cpp_type(self, ty: str) -> str:
+        return self._driver.map_python_to_cpp_type(ty)
   
